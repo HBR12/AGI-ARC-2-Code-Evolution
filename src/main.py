@@ -2,13 +2,12 @@
 main.py — Entry point for the ARC-AGI-2 Code Evolution Solver.
 
 Usage:
-    python -m src.main --challenges data/arc-agi_training_challenges.json \
-                       --solutions data/arc-agi_training_solutions.json \
+    python -m src.main --targets_dir data/targets \
                        [--num_tasks 5] [--shuffle] [--max_iterations 16] \
                        [--num_workers 4] [--output_dir results]
 
 This script:
-  1. Loads ARC-AGI task data from JSON files
+  1. Loads ARC-AGI task data from individual JSON files in a targets directory
   2. Dispatches tasks to a pool of worker threads for parallel solving
   3. Each worker runs the evolutionary solver on its assigned task
   4. Results and predictions are saved incrementally (thread-safe)
@@ -18,6 +17,7 @@ This script:
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import sys
@@ -30,16 +30,45 @@ from src.evolver import evolve_task
 from src.llm_client import get_current_cost
 
 
-def load_tasks(challenges_path: str) -> dict:
-    """Load ARC-AGI tasks from a challenges JSON file."""
-    with open(challenges_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+def load_tasks_from_directory(targets_dir: str) -> tuple[dict, dict]:
+    """
+    Load ARC-AGI tasks from a directory of individual JSON files.
 
+    Each JSON file is named {task_id}.json and contains:
+        {"train": [{"input": ..., "output": ...}, ...],
+         "test":  [{"input": ..., "output": ...}, ...]}
 
-def load_solutions(solutions_path: str) -> dict:
-    """Load ARC-AGI ground-truth solutions from a solutions JSON file."""
-    with open(solutions_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    Returns:
+        A tuple of (tasks, solutions) where:
+        - tasks: {task_id: {"train": [...], "test": [{"input": ...}]}}  (test outputs stripped)
+        - solutions: {task_id: [output_grid, ...]}  (ground-truth test outputs)
+    """
+    tasks = {}
+    solutions = {}
+
+    json_files = sorted(glob.glob(os.path.join(targets_dir, "*.json")))
+    for filepath in json_files:
+        task_id = os.path.splitext(os.path.basename(filepath))[0]
+        with open(filepath, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        # Skip files that don't have the expected ARC task structure
+        if not isinstance(data, dict) or "train" not in data or "test" not in data:
+            continue
+
+        # Extract ground-truth outputs from test pairs
+        gt_outputs = [pair["output"] for pair in data.get("test", []) if "output" in pair]
+        if gt_outputs:
+            solutions[task_id] = gt_outputs
+
+        # Build the task dict with test outputs stripped (matches solver contract)
+        task = {
+            "train": data.get("train", []),
+            "test": [{"input": pair["input"]} for pair in data.get("test", [])],
+        }
+        tasks[task_id] = task
+
+    return tasks, solutions
 
 
 # ── Thread-safe result writer ───────────────────────────────────────────────
@@ -221,29 +250,22 @@ def main():
         epilog="""
 Examples:
   # Run on 5 random tasks with 4 parallel workers
-  python -m src.main --challenges data/arc-agi_evaluation_challenges.json \\
-                     --solutions data/arc-agi_evaluation_solutions.json \\
+  python -m src.main --targets_dir data/targets \\
                      --num_tasks 5 --shuffle --num_workers 4
 
   # Run on all tasks with 2 workers and 8 iterations
-  python -m src.main --challenges data/arc-agi_evaluation_challenges.json \\
-                     --solutions data/arc-agi_evaluation_solutions.json \\
+  python -m src.main --targets_dir data/targets \\
                      --max_iterations 8 --num_workers 2
 
   # Run a specific task (single-threaded)
-  python -m src.main --challenges data/arc-agi_evaluation_challenges.json \\
-                     --solutions data/arc-agi_evaluation_solutions.json \\
+  python -m src.main --targets_dir data/targets \\
                      --task_id 007bbfb7 --num_workers 1
         """,
     )
 
     parser.add_argument(
-        "--challenges", required=True,
-        help="Path to the challenges JSON file (e.g. arc-agi_evaluation_challenges.json)",
-    )
-    parser.add_argument(
-        "--solutions", default=None,
-        help="Path to the solutions JSON file (optional, for accuracy evaluation)",
+        "--targets_dir", required=True,
+        help="Path to the directory containing individual task JSON files (e.g. data/targets)",
     )
     parser.add_argument(
         "--num_tasks", type=int, default=None,
@@ -285,15 +307,9 @@ Examples:
     args = parser.parse_args()
 
     # ── Load data ───────────────────────────────────────────────────────
-    print(f"Loading challenges from: {args.challenges}")
-    tasks = load_tasks(args.challenges)
-    print(f"  Loaded {len(tasks)} tasks.")
-
-    solutions = {}
-    if args.solutions:
-        print(f"Loading solutions from: {args.solutions}")
-        solutions = load_solutions(args.solutions)
-        print(f"  Loaded {len(solutions)} solutions.")
+    print(f"Loading tasks from directory: {args.targets_dir}")
+    tasks, solutions = load_tasks_from_directory(args.targets_dir)
+    print(f"  Loaded {len(tasks)} tasks ({len(solutions)} with ground-truth solutions).")
 
     # ── Select tasks ────────────────────────────────────────────────────
     task_ids = list(tasks.keys())
